@@ -1,0 +1,123 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+env:
+  DEPLOY_DIR: /home/${{ secrets.SERVER_USER }}/my-project
+  BACKUPS_TO_KEEP: 5
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Build
+        env:
+          DATABASE_URL: file:./db/custom.db
+          NEXT_TELEMETRY_DISABLED: 1
+        run: bun run build
+
+      - name: Package build artifact
+        run: |
+          mkdir -p /tmp/deploy-dist
+          cp -r .next/standalone /tmp/deploy-dist/next-service-dist
+          mkdir -p /tmp/deploy-dist/next-service-dist/.next
+          cp -r .next/static /tmp/deploy-dist/next-service-dist/.next/static
+          cp -r public /tmp/deploy-dist/next-service-dist/public
+          mkdir -p /tmp/deploy-dist/db
+          cp -r db/. /tmp/deploy-dist/db/
+          cp Caddyfile /tmp/deploy-dist/Caddyfile
+          cp .zscripts/start.sh /tmp/deploy-dist/start.sh
+          chmod +x /tmp/deploy-dist/start.sh
+          tar -czf /tmp/deploy.tar.gz -C /tmp/deploy-dist .
+
+      - name: Upload artifact to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          source: /tmp/deploy.tar.gz
+          target: /tmp/
+
+      - name: Extract and restart on server
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          envs: DATABASE_URL,DEPLOY_DIR,BACKUPS_TO_KEEP
+          script: |
+            set -e
+
+            echo "🚀 Deploying to $DEPLOY_DIR..."
+
+            # Stop all processes associated with the current deploy directory
+            if [ -d "$DEPLOY_DIR" ]; then
+              echo "   Stopping existing services in $DEPLOY_DIR..."
+              pids=$(pgrep -f "$DEPLOY_DIR" 2>/dev/null || true)
+              if [ -n "$pids" ]; then
+                echo "$pids" | xargs kill -TERM 2>/dev/null || true
+                sleep 3
+                # Force-kill any that haven't exited
+                remaining=$(pgrep -f "$DEPLOY_DIR" 2>/dev/null || true)
+                if [ -n "$remaining" ]; then
+                  echo "$remaining" | xargs kill -KILL 2>/dev/null || true
+                fi
+              fi
+            fi
+
+            # Backup current deploy and prune old backups
+            if [ -d "$DEPLOY_DIR" ]; then
+              BACKUP="${DEPLOY_DIR}.bak.$(date +%Y%m%d%H%M%S)"
+              mv "$DEPLOY_DIR" "$BACKUP"
+              echo "   Backed up to $BACKUP"
+
+              # Keep only the last N backups
+              KEEP="${BACKUPS_TO_KEEP:-5}"
+              ls -dt "${DEPLOY_DIR}.bak."* 2>/dev/null | tail -n +"$((KEEP + 1))" | xargs rm -rf 2>/dev/null || true
+            fi
+
+            # Extract new build
+            mkdir -p "$DEPLOY_DIR"
+            tar -xzf /tmp/deploy.tar.gz -C "$DEPLOY_DIR"
+            rm -f /tmp/deploy.tar.gz
+
+            # Write .env file for production
+            DB_URL="${DATABASE_URL:-file:$DEPLOY_DIR/db/custom.db}"
+            printf 'DATABASE_URL=%s\nPORT=3000\nHOSTNAME=0.0.0.0\nNODE_ENV=production\n' "$DB_URL" > "$DEPLOY_DIR/.env"
+
+            # Start all services via start.sh as a detached background process
+            cd "$DEPLOY_DIR"
+            nohup ./start.sh > "$DEPLOY_DIR/server.log" 2>&1 &
+            disown $!
+
+            # Poll until Caddy/Next.js is accepting connections (up to 30s)
+            echo "   Waiting for service to become ready..."
+            for i in $(seq 1 10); do
+              sleep 2
+              if curl -fsS --max-time 2 http://localhost:3000 > /dev/null 2>&1; then
+                echo "✅ Deployment complete — service is up"
+                exit 0
+              fi
+              echo "   Attempt $i/10: not ready yet..."
+            done
+
+            echo "❌ Service did not become ready in time. Check $DEPLOY_DIR/server.log"
+            tail -30 "$DEPLOY_DIR/server.log" || true
+            exit 1
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
